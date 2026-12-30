@@ -1,0 +1,12 @@
+import std.file
+
+main {
+    path = temp_path(false)?
+    write_file(path.clone(), "Subject: =?UTF-8?Q?=C5=BDem=C4=97?=\nContent-Type: multipart/mixed; boundary=part\n\n--part\nContent-Type: text/plain\n\nok\n--part\nContent-Type: application/octet-stream\nContent-Disposition: attachment; filename=a\nContent-Transfer-Encoding: base64\n\neA==\n--part--\n")?
+    message = mail.parse(path.clone())?
+    if message.subject != "Žemė" or message.text.trim != "ok" or message.attachments[0].name != "a" or Text.from_bytes(message.attachments[0].bytes)? != "x" {
+        exit(5)
+    }
+    remove_file(path)?
+    print("mail passed")
+}

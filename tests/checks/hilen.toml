@@ -1,0 +1,5 @@
+[package]
+name = "mail_checks"
+
+[dependencies]
+mail = { path = "../.." }
