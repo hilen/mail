@@ -1,5 +1,5 @@
 # mail
 
-Install the [format service](https://github.com/hilen/formats) before using this package.
+`mail.parse` reads a saved message in the application. It handles multipart messages, encoded headers, quoted-printable content and base64 attachments. It uses the [crypto package](https://github.com/hilen/crypto) for decoding.
 
-`mail.parse` reads a message from a file. The [test](tests/checks/main.hl) checks the decoded subject, text and attachment bytes.
+Run `make test` to check the decoded subject, text and attachment bytes.

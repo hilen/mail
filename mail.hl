@@ -1,4 +1,4 @@
-import std.json
+import std { file text }
 
 Header { key: Text value: Text }
 Attachment { name: Text mime: Text cid: Text bytes: [U8] }
@@ -12,5 +12,304 @@ Message {
 }
 
 parse(path: Text) -> Result<Message> {
-    from_json<Message>(formats.invoke("mail", json(path))?)
+    message = Message { sender: "" subject: "" text: "" html: "" headers: [] attachments: [] }
+    message.read_part(read_bytes(path)?, 0)?
+    Ok(message)
+}
+
+section(s: Text, start: I64, end: I64) -> Text {
+    if end <= start {
+        return ""
+    }
+    s.part(start, end - 1).clone()
+}
+
+find_byte(s: Text, from: I64, ch: U8) {
+    for i = from..s.size {
+        if s.byte(i) == ch {
+            return i
+        }
+    }
+    s.size
+}
+
+hex_digit(c: U8) -> Result<I64> {
+    if c >= '0' and c <= '9' {
+        return Ok(I64(c) - 48)
+    }
+    if c >= 'A' and c <= 'F' {
+        return Ok(I64(c) - 55)
+    }
+    if c >= 'a' and c <= 'f' {
+        return Ok(I64(c) - 87)
+    }
+    Err("invalid encoded byte")
+}
+
+unescape(data: [U8], marker: U8) -> Result<[U8]> {
+    out: [U8] = []
+    i = 0
+    while i < data.count {
+        c = data[i]
+        i++
+        if c != marker {
+            out.append(c)
+            continue
+        }
+        if marker == '=' and i < data.count and data[i] == 13 {
+            i++
+        }
+        if marker == '=' and i < data.count and data[i] == 10 {
+            i++
+            continue
+        }
+        if i + 1 >= data.count {
+            return Err("truncated encoded byte")
+        }
+        out.append(U8(hex_digit(data[i])? * 16 + hex_digit(data[i + 1])?))
+        i += 2
+    }
+    Ok(out)
+}
+
+decoded_text(data: [U8], charset: Text) -> Result<Text> {
+    encoding = charset.lowercase
+    if ["windows-1252" "cp1252" "iso-8859-1" "latin1" "latin-1"].contains(encoding) {
+        extras = [8364 129 8218 402 8222 8230 8224 8225 710 8240 352 8249 338 141 381 143
+                  144 8216 8217 8220 8221 8226 8211 8212 732 8482 353 8250 339 157 382 376]
+        text = ""
+        for byte in data {
+            code = I64(byte)
+            if code >= 128 and code < 160 and (encoding == "windows-1252" or encoding == "cp1252") {
+                code = extras[code - 128]
+            }
+            text += letter(code)
+        }
+        return Ok(text)
+    }
+    Text.from_bytes(data)
+}
+
+decode_word(raw: Text) -> Result<Text> {
+    text = ""
+    pos = 0
+    last = 0
+    while pos + 6 < raw.size {
+        if raw.byte(pos) != '=' or raw.byte(pos + 1) != '?' {
+            pos++
+            continue
+        }
+        sep = find_byte(raw, pos + 2, '?')
+        if sep + 3 >= raw.size or raw.byte(sep + 2) != '?' {
+            pos++
+            continue
+        }
+        end = find_byte(raw, sep + 3, '?')
+        if end + 1 >= raw.size or raw.byte(end + 1) != '=' {
+            pos++
+            continue
+        }
+        charset = section(raw, pos + 2, sep)
+        body = section(raw, sep + 3, end)
+        method = raw.byte(sep + 1)
+        data = if method == 'Q' or method == 'q' {
+            unescape(body.replace("_", " ").bytes, '=')?
+        } else if method == 'B' or method == 'b' {
+            crypto.unbase64(body)?
+        } else {
+            return Err("unknown encoded header method")
+        }
+        gap = section(raw, last, pos)
+        if last == 0 or not gap.trim.is_empty {
+            text += gap
+        }
+        text += decoded_text(data, charset)?
+        pos = end + 2
+        last = pos
+    }
+    Ok(text + section(raw, last, raw.size))
+}
+
+parameter(raw: Text, key: Text) -> Result<Text> {
+    i = find_byte(raw, 0, ';')
+    result = ""
+    while i < raw.size {
+        i++
+        start = i
+        while i < raw.size and raw.byte(i) != '=' and raw.byte(i) != ';' {
+            i++
+        }
+        if i >= raw.size or raw.byte(i) == ';' {
+            continue
+        }
+        name = section(raw, start, i).trim.lowercase
+        i++
+        while i < raw.size and (raw.byte(i) == ' ' or raw.byte(i) == 9) {
+            i++
+        }
+        value = ""
+        if i < raw.size and raw.byte(i) == '"' {
+            i++
+            while i < raw.size and raw.byte(i) != '"' {
+                if raw.byte(i) == 92 and i + 1 < raw.size {
+                    i++
+                }
+                start = i
+                i++
+                while i < raw.size and raw.byte(i) != '"' and raw.byte(i) != 92 {
+                    i++
+                }
+                value += section(raw, start, i)
+            }
+            i = find_byte(raw, i, ';')
+        } else {
+            start = i
+            i = find_byte(raw, i, ';')
+            value = section(raw, start, i).trim.clone()
+        }
+        if name == key + "*" {
+            parts = value.split("'")
+            if parts.count == 3 {
+                return decoded_text(unescape(parts[2].bytes, '%')?, parts[0].clone())
+            }
+        }
+        if name == key {
+            result = decode_word(value)?
+        }
+    }
+    Ok(result)
+}
+
+field(headers: [Header], key: Text, fallback: Text = "") -> Text {
+    for h in headers {
+        if h.key == key {
+            return h.value.clone()
+        }
+    }
+    fallback
+}
+
+Message {
+    read_part(data: [U8], depth: I64) -> Result {
+        if depth > 48 {
+            return Err("too many nested message parts")
+        }
+        fields: [Header] = []
+        at = 0
+        while at < data.count {
+            start = at
+            while at < data.count and data[at] != 10 {
+                at++
+            }
+            end = at
+            if end > start and data[end - 1] == 13 {
+                end--
+            }
+            if at < data.count {
+                at++
+            }
+            if start == end {
+                break
+            }
+            line = Text.from_bytes(data.slice(start, end - 1).clone())?
+            if (line.starts_with(" ") or line.starts_with(letter(9))) and not fields.is_empty {
+                fields[fields.count - 1].value += " " + line.trim.clone()
+            } else {
+                colon = find_byte(line, 0, ':')
+                if colon == 0 or colon == line.size {
+                    return Err("invalid message header")
+                }
+                fields.append(Header { key: section(line, 0, colon).lowercase value: section(line, colon + 1, line.size).trim.clone() })
+            }
+        }
+        if depth == 0 {
+            headers = fields.clone()
+            subject = decode_word(field(fields, "subject"))?
+            address = field(fields, "from")
+            left = find_byte(address, 0, '<')
+            if left < address.size {
+                sender = section(address, left + 1, find_byte(address, left + 1, '>'))
+            } else {
+                sender = address
+            }
+        }
+        content = field(fields, "content-type", "text/plain")
+        mime = content.split(";")[0].trim.lowercase
+        disposition = field(fields, "content-disposition")
+        if mime.starts_with("multipart/") {
+            boundary = parameter(content, "boundary")?
+            if boundary.is_empty {
+                return Err("missing message boundary")
+            }
+            return multipart(data, at, "--" + boundary, depth)
+        }
+        bytes: [U8] = []
+        if at < data.count {
+            bytes = data.slice(at, data.count - 1).clone()
+        }
+        encoding = field(fields, "content-transfer-encoding").lowercase
+        if encoding == "base64" {
+            encoded = Text.from_bytes(bytes)?.words.join("")
+            bytes = crypto.unbase64(encoded)?
+        } else if encoding == "quoted-printable" {
+            bytes = unescape(bytes, '=')?
+        }
+        name = parameter(disposition, "filename")?
+        if name.is_empty {
+            name = parameter(content, "name")?
+        }
+        if (mime == "text/plain" or mime == "text/html") and name.is_empty and not disposition.lowercase.starts_with("attachment") {
+            body = decoded_text(bytes, parameter(content, "charset")?)?
+            if mime == "text/plain" {
+                text += body
+            } else {
+                html += body
+            }
+        } else {
+            attachments.append(Attachment { name: name mime: mime cid: field(fields, "content-id") bytes: bytes })
+        }
+        Ok
+    }
+
+    multipart(data: [U8], offset: I64, marker: Text, depth: I64) -> Result {
+        at = offset
+        part = -1
+        while at < data.count {
+            line = at
+            while at < data.count and data[at] != 10 {
+                at++
+            }
+            end = at
+            if at < data.count {
+                at++
+            }
+            if end - line < marker.size or data[line] != '-' or data.slice(line, line + marker.size - 1) != marker.bytes {
+                continue
+            }
+            while end > line and (data[end - 1] == 13 or data[end - 1] == ' ' or data[end - 1] == 9) {
+                end--
+            }
+            closing = end - line == marker.size + 2 and data[end - 1] == '-' and data[end - 2] == '-'
+            if not closing and end - line != marker.size {
+                continue
+            }
+            if part >= 0 {
+                stop = line
+                if stop > part and data[stop - 1] == 10 {
+                    stop--
+                }
+                if stop > part and data[stop - 1] == 13 {
+                    stop--
+                }
+                if stop > part {
+                    read_part(data.slice(part, stop - 1).clone(), depth + 1)?
+                }
+            }
+            if closing {
+                return Ok
+            }
+            part = at
+        }
+        Err("unterminated multipart message")
+    }
 }
